@@ -8,6 +8,8 @@ await run(
   `create role anon;create role authenticated;create role service_role bypassrls;create schema auth;create table auth.users(id uuid primary key);create function auth.uid() returns uuid language sql as $$select current_setting('app.uid')::uuid$$;create schema storage;create table storage.buckets(id text,name text,public boolean,file_size_limit int,allowed_mime_types text[]);create table storage.objects(bucket_id text);`,
 );
 await run(readFileSync("supabase/001.sql", "utf8"));
+await run(readFileSync("supabase/002_admin_product_redesign.sql", "utf8"));
+await run(readFileSync("supabase/003_complete_system.sql", "utf8"));
 const user = crypto.randomUUID(),
   id = crypto.randomUUID();
 await run(`insert into auth.users values('${user}');set role service_role`);
@@ -44,5 +46,17 @@ await run(
 const pricing = `'${user}','${crypto.randomUUID()}','{"pin":"638001"}','{"SS2-Free size":1}','WELCOME',false`;
 assert.equal((await one(`select * from reserve(${pricing},true)`)).total, 1440);
 await assert.rejects(one(`select * from reserve(${pricing},false,99)`));
+await run(`insert into product_costs(product_id,cost_price) values(1,3000)`);
+await run(`set role authenticated;set app.uid='${user}'`);
+assert.equal(await one("select * from product_costs"), undefined);
+await run("set role service_role");
+await run("update products set status='draft' where id=3");
+await assert.rejects(one(`select * from reserve(${pricing},true)`));
+await run(`insert into profiles(id,name) values('${user}','Priya')`);
+const prof = await one(`select customer_ref from profiles where id='${user}'`);
+assert.equal(prof.customer_ref, "SSS-CUS-00001");
+await run(`set role authenticated;set app.uid='${user}'`);
+assert.equal(await one("select * from delivery_verifications"), undefined);
+assert.equal(await one("select * from delivery_tokens"), undefined);
 console.log("OK");
 await db.close();

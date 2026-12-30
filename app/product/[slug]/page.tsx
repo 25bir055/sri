@@ -1,21 +1,27 @@
 import Shop from "../../shop";
 import { catalog } from "../../db";
 import { notFound } from "next/navigation";
-type Props = { params: Promise<{ slug: string }> };
+type Props = {
+  params: Promise<{ slug: string }>;
+  searchParams?: Promise<{ preview?: string }>;
+};
 export async function generateMetadata({ params }: Props) {
   const { slug } = await params,
     p = (await catalog()).products.find((p) => p.slug === slug);
+  const plainDesc = String(p?.description || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
   return {
-    title: p?.name + " | Sri Shivani Silks",
-    description: p?.description,
+    title: (p?.name || "Product") + " | Sri Shivani Silks",
+    description: plainDesc,
     openGraph: { images: p?.images || [] },
   };
 }
-export default async function Detail({ params }: Props) {
+export default async function Detail({ params, searchParams }: Props) {
   const { slug } = await params,
-    data = await catalog(),
+    sp = searchParams ? await searchParams : {},
+    data = await catalog(sp.preview === "1"),
     p = data.products.find((p) => p.slug === slug);
   if (!p) notFound();
+  const plainDesc = String(p.description || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
   return (
     <>
       <script
@@ -32,7 +38,7 @@ export default async function Detail({ params }: Props) {
                   process.env.NEXT_PUBLIC_SITE_URL || "http://localhost:3000",
                 ),
             ),
-            description: p.description,
+            description: plainDesc,
             offers: p.variants.map((v) => ({
               "@type": "Offer",
               priceCurrency: "INR",

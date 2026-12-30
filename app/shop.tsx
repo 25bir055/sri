@@ -59,8 +59,11 @@ export default function Shop({
     [wishlist, wish] = useState<number[]>([]);
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    if (panel) dialog.current?.showModal();
-    else dialog.current?.close();
+    if (panel) {
+      if (!dialog.current?.open) dialog.current?.showModal();
+    } else if (dialog.current?.open) {
+      dialog.current.close();
+    }
     note("");
   }, [panel]);
   useEffect(() => {
@@ -73,6 +76,7 @@ export default function Shop({
     const sub = client?.auth.onAuthStateChange((event, session) => {
       user(session?.user.id || "");
       if (!session) restore();
+      else api("sync_profile", {}).catch(() => undefined);
       if (event === "PASSWORD_RECOVERY") show("Reset");
     });
     return () => sub?.data.subscription.unsubscribe();
@@ -308,20 +312,38 @@ export default function Shop({
             <h3>
               {money(v.price)} <del>{money(v.mrp)}</del>
             </h3>
-            <p>{p.description}</p>
+            <div
+              className="rich-desc"
+              dangerouslySetInnerHTML={{
+                __html: String(p.description || "")
+                  .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, "")
+                  .replace(/<style[\s\S]*?>[\s\S]*?<\/style>/gi, "")
+                  .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+                  .replace(/javascript:/gi, ""),
+              }}
+            />
             <p>
-              {p.fabric} · {p.colour} · {p.length}
+              {[p.fabric, p.colour, p.length].filter(Boolean).join(" · ")}
             </p>
             <p>
               {v.sku} · {v.stock} in stock · {p.care}
             </p>
-            {p.variants.map((x, i) => (
+            {p.variants.map((x: any, i: number) => (
               <button
                 key={x.sku}
                 className={v === x ? "solid" : "outline"}
-                onClick={() => select(i)}
+                onClick={() => {
+                  select(i);
+                  if (x.image_url) {
+                    const imgIdx = p.images.indexOf(x.image_url);
+                    if (imgIdx >= 0) zoom(imgIdx);
+                  }
+                }}
               >
-                {x.size}
+                {x.colour &&
+                p.variants.some((y: any) => y.colour && y.colour !== x.colour)
+                  ? `${x.colour} · ${x.size}`
+                  : x.size}
               </button>
             ))}
             <hr />
