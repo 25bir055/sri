@@ -42,11 +42,13 @@ function statusBadge(status: string) {
   const map: Record<string, string> = {
     pending: "bg-amber-100 text-amber-800",
     confirmed: "bg-blue-100 text-blue-800",
+    processing: "bg-sky-100 text-sky-800",
     packing: "bg-indigo-100 text-indigo-800",
     ready_to_ship: "bg-cyan-100 text-cyan-800",
     shipped: "bg-purple-100 text-purple-800",
     out_for_delivery: "bg-violet-100 text-violet-800",
     delivered: "bg-emerald-100 text-emerald-800",
+    cancellation_requested: "bg-orange-100 text-orange-800",
     cancelled: "bg-red-100 text-red-800",
   };
   return (
@@ -61,6 +63,7 @@ function statusBadge(status: string) {
 export default function OrdersManager({
   orders,
   shipments,
+  cancellations = [],
   staff,
   initialFilter = "all",
   onRefresh,
@@ -68,6 +71,7 @@ export default function OrdersManager({
 }: {
   orders: any[];
   shipments: any[];
+  cancellations?: any[];
   staff: { id: string; role: string; email: string }[];
   initialFilter?: string;
   onRefresh: () => void;
@@ -108,6 +112,12 @@ export default function OrdersManager({
     return m;
   }, [shipments]);
 
+  const cancellationByOrder = useMemo(() => {
+    const m = new Map<string, any>();
+    for (const c of cancellations) m.set(c.order_id, c);
+    return m;
+  }, [cancellations]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return orders.filter((o) => {
@@ -115,6 +125,8 @@ export default function OrdersManager({
         if (!["paid", "cod"].includes(o.payment) || o.status === "cancelled") return false;
       } else if (filter === "new_paid") {
         if (o.payment !== "paid" || o.status !== "confirmed") return false;
+      } else if (filter === "cancellations") {
+        if (o.status !== "cancellation_requested" && !cancellationByOrder.has(o.id)) return false;
       } else if (filter === "pending_payment") {
         if (!["pending", "failed"].includes(o.payment)) return false;
       } else if (filter !== "all" && o.status !== filter) {
@@ -128,7 +140,7 @@ export default function OrdersManager({
         String(o.address?.phone || "").toLowerCase().includes(q)
       );
     });
-  }, [orders, filter, search]);
+  }, [orders, filter, search, cancellationByOrder]);
 
   async function triggerAction(orderId: string, action: string, extra: object = {}) {
     setBusy(true);
@@ -289,7 +301,64 @@ export default function OrdersManager({
 
           {/* Workflow Action Buttons */}
           <div className="mt-5 flex flex-wrap gap-2 border-t border-[#eadfd6] pt-4">
+            {detailOrder.status === "cancellation_requested" && (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    if (confirm("Approve cancellation? This will cancel the order, restore stock, and initiate refund if paid online.")) {
+                      triggerAction(detailOrder.id, "approve_cancellation");
+                    }
+                  }}
+                  className="rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white"
+                >
+                  Approve Cancellation
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    const note = prompt("Reason for rejecting cancellation:", "Order is already being prepared");
+                    if (note !== null) triggerAction(detailOrder.id, "reject_cancellation", { note });
+                  }}
+                  className="rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-800"
+                >
+                  Reject Cancellation
+                </button>
+              </>
+            )}
+            {isVerifiedPaid && detailOrder.status === "pending" && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => triggerAction(detailOrder.id, "confirm_order")}
+                className="solid text-xs"
+              >
+                Confirm Order
+              </button>
+            )}
             {isVerifiedPaid && detailOrder.status === "confirmed" && (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => triggerAction(detailOrder.id, "processing")}
+                  className="outline text-xs"
+                >
+                  Mark as Processing
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => triggerAction(detailOrder.id, "packing")}
+                  className="solid text-xs"
+                >
+                  Start Packing
+                </button>
+              </>
+            )}
+            {isVerifiedPaid && detailOrder.status === "processing" && (
               <button
                 type="button"
                 disabled={busy}
@@ -420,6 +489,7 @@ export default function OrdersManager({
           {[
             { key: "all", label: "All" },
             { key: "new_paid", label: "New Paid" },
+            { key: "cancellations", label: "Cancellation Requests" },
             { key: "packing", label: "Packing" },
             { key: "ready_to_ship", label: "Ready to Ship" },
             { key: "shipped", label: "Shipped" },
@@ -500,6 +570,30 @@ export default function OrdersManager({
                       >
                         View
                       </button>
+                      {o.status === "cancellation_requested" && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (confirm("Approve cancellation & restore stock?"))
+                                triggerAction(o.id, "approve_cancellation");
+                            }}
+                            className="rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white"
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const note = prompt("Rejection reason:", "Order already in progress");
+                              if (note !== null) triggerAction(o.id, "reject_cancellation", { note });
+                            }}
+                            className="rounded border border-red-300 bg-red-50 px-2 py-1 text-[11px] text-red-800"
+                          >
+                            Reject
+                          </button>
+                        </>
+                      )}
                       {isPaid && o.status === "confirmed" && (
                         <button
                           type="button"

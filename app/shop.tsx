@@ -785,12 +785,15 @@ export default function Shop({
           <Checkout
             uid={uid}
             items={cart}
+            lines={lines}
             cod={shipping.cod}
             done={async () => {
               await client!.from("cart_items").delete().eq("owner", uid);
+              localStorage.removeItem("cart");
               bag({});
-              show("Account");
             }}
+            onTrackOrder={() => show("Account")}
+            onContinue={() => show("")}
           />
         )}
         {msg}

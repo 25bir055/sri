@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { client } from "./db";
 import { money } from "./data";
+import { api } from "./actions";
 import {
   User,
   Package,
@@ -66,6 +67,9 @@ export default function Account({
   const [returnOrder, setReturnOrder] = useState<any | null>(null);
   const [returnReason, setReturnReason] = useState("Defective or damaged item");
   const [returnNotes, setReturnNotes] = useState("");
+  const [cancelOrder, setCancelOrder] = useState<any | null>(null);
+  const [cancelReason, setCancelReason] = useState("");
+  const [cancelBusy, setCancelBusy] = useState(false);
 
   // Address Form State
   const [isAddressModalOpen, setIsAddressModalOpen] = useState(false);
@@ -100,15 +104,24 @@ export default function Account({
         if (data?.user?.email) setEmail(data.user.email);
       });
 
-      // Fetch Orders
+      // Fetch Orders (with fallback if cancellation_requests migration not yet applied)
       client
         .from("orders")
-        .select("*,order_items(*),return_requests(*)")
+        .select("*,order_items(*),return_requests(*),cancellation_requests(*)")
         .eq("owner", uid)
         .order("created_at", { ascending: false })
-        .then(({ data, error }) => {
-          if (error) note({ text: "Unable to read orders", type: "error" });
-          else loadOrders(data || []);
+        .then(async ({ data, error }) => {
+          if (error) {
+            const fb = await client!
+              .from("orders")
+              .select("*,order_items(*),return_requests(*)")
+              .eq("owner", uid)
+              .order("created_at", { ascending: false });
+            if (fb.error) note({ text: "Unable to read orders", type: "error" });
+            else loadOrders(fb.data || []);
+          } else {
+            loadOrders(data || []);
+          }
         });
 
       // Fetch Profile
@@ -735,16 +748,30 @@ export default function Account({
                       </div>
 
                       <div className="flex items-center gap-2 ml-auto">
-                        {isPending && (
+                        {(o.payment === "pending" || o.payment === "failed") &&
+                          o.status !== "cancelled" && (
                           <button
                             onClick={() =>
                               import("./checkout").then((m) =>
-                                m.resume(o, () => location.reload(), alert)
+                                m.resume(o, () => location.reload(), (t) => note({ text: t, type: "error" }))
                               )
                             }
                             className="px-3 py-1.5 bg-[#800020] text-white font-medium rounded hover:bg-[#600018] transition"
                           >
-                            Resume Payment
+                            Retry Payment
+                          </button>
+                        )}
+
+                        {["pending", "confirmed", "processing", "packing", "ready_to_ship"].includes(o.status) &&
+                          !(o.cancellation_requests?.length > 0) && (
+                          <button
+                            onClick={() => {
+                              setCancelOrder(o);
+                              setCancelReason("");
+                            }}
+                            className="px-3 py-1.5 border border-red-300 bg-red-50 text-red-800 hover:bg-red-100 rounded font-medium"
+                          >
+                            Cancel Order
                           </button>
                         )}
 
@@ -1383,6 +1410,85 @@ export default function Account({
                   <span>{money(invoiceOrder.total)}</span>
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Cancellation Request Modal */}
+      {cancelOrder && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md space-y-4 rounded-xl bg-white p-5 shadow-xl text-xs">
+            <div className="flex items-center justify-between border-b border-gray-200 pb-2">
+              <h3 className="font-serif text-lg font-bold text-[#800020]">
+                Request Order Cancellation
+              </h3>
+              <button onClick={() => setCancelOrder(null)} aria-label="Close">
+                <X size={18} />
+              </button>
+            </div>
+            <p className="text-gray-700">
+              Order ID: <strong className="font-mono">#{cancelOrder.id.slice(0, 8)}</strong> ·{" "}
+              Total: <strong>{money(cancelOrder.total)}</strong>
+            </p>
+            <div className="rounded-lg bg-gray-50 p-2.5 text-[11px] text-gray-700">
+              {(cancelOrder.order_items || []).map((it: any) => `${it.name} × ${it.qty}`).join(", ")}
+            </div>
+            <label className="block font-medium text-gray-700">
+              Cancellation Reason *
+              <textarea
+                rows={3}
+                required
+                value={cancelReason}
+                onChange={(e) => setCancelReason(e.target.value)}
+                placeholder="Tell us why you want to cancel this order…"
+                className="mt-1 w-full rounded border border-gray-300 p-2"
+              />
+            </label>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setCancelOrder(null)}
+                className="px-3 py-1.5 border border-gray-300 rounded text-gray-700"
+              >
+                Go Back
+              </button>
+              <button
+                type="button"
+                disabled={cancelBusy}
+                onClick={async () => {
+                  if (cancelReason.trim().length < 3) {
+                    note({ text: "Please enter a cancellation reason.", type: "error" });
+                    return;
+                  }
+                  setCancelBusy(true);
+                  try {
+                    await api("request_cancellation", {
+                      id: cancelOrder.id,
+                      reason: cancelReason.trim(),
+                    });
+                    loadOrders((prev) =>
+                      prev.map((x) =>
+                        x.id === cancelOrder.id
+                          ? { ...x, status: "cancellation_requested", cancellation_requests: [{ status: "requested", reason: cancelReason.trim() }] }
+                          : x,
+                      ),
+                    );
+                    setCancelOrder(null);
+                    note({
+                      text: "Your cancellation request has been submitted. Please wait for admin approval.",
+                      type: "success",
+                    });
+                  } catch (e: any) {
+                    note({ text: e?.message || "Unable to submit cancellation request.", type: "error" });
+                  } finally {
+                    setCancelBusy(false);
+                  }
+                }}
+                className="px-3 py-1.5 bg-[#800020] text-white rounded font-semibold"
+              >
+                {cancelBusy ? "Submitting…" : "Confirm Cancellation Request"}
+              </button>
             </div>
           </div>
         </div>

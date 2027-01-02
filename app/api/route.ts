@@ -124,7 +124,22 @@ export async function POST(req: Request) {
     });
     const rpc = async (name: string, args: Record<string, unknown>) => {
       const { data, error } = await db.rpc(name, args);
-      check(!error);
+      if (error) {
+        const msg = String(error.message || "");
+        if (msg.includes("too many pending orders")) {
+          throw new Error("You have 3 pending unpaid orders. Please complete or cancel one in your Account before placing a new order.");
+        }
+        if (msg.includes("price changed")) {
+          throw new Error("Item prices changed. Please review your total again.");
+        }
+        if (msg.includes("invalid")) {
+          throw new Error("Delivery PIN code is not serviceable or selected payment method is unavailable.");
+        }
+        if (error.code === "P0002" || msg.includes("no data")) {
+          throw new Error("One or more items are out of stock, or the coupon code is invalid/expired.");
+        }
+        throw new Error("Unable to reserve order. Please check stock and delivery details.");
+      }
       return data;
     };
     const raw = await req.text();
@@ -247,19 +262,195 @@ export async function POST(req: Request) {
       return json({ ok: true });
     }
 
-    if (!user.email_confirmed_at) throw Error();
+    if (!user.email_confirmed_at) {
+      throw new Error("Please confirm your email address before placing an order.");
+    }
 
-    if (["packing", "ready_to_ship", "ship", "cancel", "refund"].includes(b.action)) {
+    if (b.action === "payment_failed") {
+      const reason = String(b.reason || "Payment failed").slice(0, 200);
+      const { data: ord } = await db
+        .from("orders")
+        .update({ payment: "failed", failure_reason: reason })
+        .eq("id", r)
+        .eq("owner", u)
+        .eq("payment", "pending")
+        .select("*")
+        .maybeSingle();
+      if (ord) {
+        await recordInAppNotification(db, {
+          audience: "admin",
+          eventType: "payment_failed",
+          title: "PAYMENT FAILED",
+          body: `Order #${ord.id.slice(0, 8)} · ₹${Number(ord.total || 0).toLocaleString("en-IN")} · ${reason}`,
+          orderId: ord.id,
+          link: "/admin",
+          dedupeKey: `pay-fail:${ord.id}:${Date.now()}`,
+        });
+      }
+      return json({ ok: true });
+    }
+
+    if (b.action === "request_cancellation") {
+      const reason = String(b.reason || "").trim().slice(0, 500);
+      if (reason.length < 3) {
+        throw new Error("Please provide a reason for cancellation.");
+      }
+      const { data: ord } = await db
+        .from("orders")
+        .select("*")
+        .eq("id", r)
+        .eq("owner", u)
+        .single();
+      if (!ord) throw new Error("Order not found.");
+
+      const eligible = ["pending", "confirmed", "processing", "packing", "ready_to_ship"];
+      if (!eligible.includes(ord.status)) {
+        throw new Error("This order is no longer eligible for cancellation.");
+      }
+
+      const { data: existingReq } = await db
+        .from("cancellation_requests")
+        .select("id,status")
+        .eq("order_id", ord.id)
+        .maybeSingle();
+      if (existingReq) {
+        throw new Error("A cancellation request has already been submitted for this order.");
+      }
+
+      const { error: reqErr } = await db.from("cancellation_requests").insert({
+        order_id: ord.id,
+        owner: u,
+        reason,
+        previous_status: ord.status,
+        status: "requested",
+      });
+      if (reqErr) throw new Error("Unable to submit cancellation request.");
+
+      await db
+        .from("orders")
+        .update({ status: "cancellation_requested" })
+        .eq("id", ord.id);
+
+      await db
+        .from("order_status_history")
+        .insert({
+          order_id: ord.id,
+          status: "cancellation_requested",
+          note: `Customer requested cancellation: ${reason}`,
+          actor_id: u,
+        })
+        .then(() => undefined, () => undefined);
+
+      const addr = ord.address || {};
+      await recordInAppNotification(db, {
+        audience: "admin",
+        eventType: "cancellation_requested",
+        title: "CANCELLATION REQUESTED",
+        body: `Order #${ord.id.slice(0, 8)} · ${addr.name || "Customer"} · Reason: ${reason}`,
+        orderId: ord.id,
+        link: "/admin",
+        dedupeKey: `cancel-req:${ord.id}`,
+      });
+
+      const adminEmail = env.ADMIN_NOTIFICATION_EMAIL || env.ADMIN_EMAIL;
+      if (adminEmail) {
+        await queueAndSendEmail(db, {
+          recipient: adminEmail,
+          eventType: "cancellation_requested",
+          orderId: ord.id,
+          subject: `Cancellation Request #${ord.id.slice(0, 8)} — Sri Shivani Silks`,
+          idempotencyKey: `admin-cancel-req:${ord.id}`,
+          html: brandedEmailHtml({
+            title: "Cancellation Requested",
+            subtitle: "ADMIN APPROVAL REQUIRED",
+            greeting: "Hello Admin,",
+            bodyHtml: `<p>Customer <strong>${addr.name || "Customer"}</strong> requested cancellation for order <strong>#${ord.id.slice(0, 8)}</strong>.</p>
+              <p><strong>Reason:</strong> ${reason}</p>
+              <p><strong>Order Total:</strong> ₹${Number(ord.total || 0).toLocaleString("en-IN")}</p>`,
+            ctaText: "Review in Admin Dashboard",
+            ctaUrl: `${env.NEXT_PUBLIC_SITE_URL || "http://localhost:3000"}/admin`,
+          }),
+        });
+      }
+
+      if (user.email) {
+        await queueAndSendEmail(db, {
+          recipient: user.email,
+          eventType: "cancellation_requested_customer",
+          orderId: ord.id,
+          subject: `Cancellation Request Received #${ord.id.slice(0, 8)}`,
+          idempotencyKey: `cust-cancel-req:${ord.id}`,
+          html: brandedEmailHtml({
+            title: "Cancellation Request Submitted",
+            subtitle: "PENDING ADMIN APPROVAL",
+            greeting: `Hello ${addr.name || "Customer"},`,
+            bodyHtml: `<p>Your cancellation request for order <strong>#${ord.id.slice(0, 8)}</strong> has been submitted and is awaiting admin review.</p>
+              <p><strong>Reason:</strong> ${reason}</p>`,
+          }),
+        });
+      }
+
+      return json({ ok: true });
+    }
+
+    if (
+      [
+        "confirm_order",
+        "processing",
+        "packing",
+        "ready_to_ship",
+        "out_for_delivery",
+        "delivered",
+        "ship",
+        "cancel",
+        "refund",
+        "approve_cancellation",
+        "reject_cancellation",
+      ].includes(b.action)
+    ) {
       check(
         (await db.from("user_roles").select("id").eq("id", u).in("role", ["admin", "super_admin", "store_admin"]).single()).data,
       );
+      if (b.action === "confirm_order") {
+        const { data } = await db
+          .from("orders")
+          .update({ status: "confirmed" })
+          .eq("id", r)
+          .in("status", ["pending", "confirmed"])
+          .in("payment", ["paid", "cod"])
+          .select()
+          .single();
+        check(data);
+        await db.from("order_status_history").insert({
+          order_id: r,
+          status: "confirmed",
+          note: "Confirmed by admin",
+          actor_id: u,
+        }).then(() => undefined, () => undefined);
+      }
+      if (b.action === "processing") {
+        const { data } = await db
+          .from("orders")
+          .update({ status: "processing" })
+          .eq("id", r)
+          .eq("status", "confirmed")
+          .select()
+          .single();
+        check(data);
+        await db.from("order_status_history").insert({
+          order_id: r,
+          status: "processing",
+          note: "Order marked as processing",
+          actor_id: u,
+        }).then(() => undefined, () => undefined);
+      }
       if (b.action === "packing" || b.action === "ready_to_ship") {
-        const expectedPrev = b.action === "packing" ? "confirmed" : "packing";
+        const allowedPrev = b.action === "packing" ? ["confirmed", "processing"] : ["packing"];
         const { data } = await db
           .from("orders")
           .update({ status: b.action })
           .eq("id", r)
-          .eq("status", expectedPrev)
+          .in("status", allowedPrev)
           .select()
           .single();
         check(data);
@@ -272,6 +463,167 @@ export async function POST(req: Request) {
             actor_id: u,
           })
           .then(() => undefined, () => undefined);
+      }
+      if (b.action === "out_for_delivery" || b.action === "delivered") {
+        const allowedPrev = b.action === "out_for_delivery" ? ["shipped"] : ["shipped", "out_for_delivery"];
+        const { data } = await db
+          .from("orders")
+          .update({ status: b.action })
+          .eq("id", r)
+          .in("status", allowedPrev)
+          .select()
+          .single();
+        check(data);
+        await db.from("order_status_history").insert({
+          order_id: r,
+          status: b.action,
+          note: b.action === "out_for_delivery" ? "Out for delivery" : "Marked delivered",
+          actor_id: u,
+        }).then(() => undefined, () => undefined);
+      }
+      if (b.action === "approve_cancellation") {
+        const { data: reqRow } = await db
+          .from("cancellation_requests")
+          .select("*")
+          .eq("order_id", r)
+          .eq("status", "requested")
+          .single();
+        check(reqRow);
+
+        await rpc("cancel_order", { r });
+        const { data: ord } = await db.from("orders").select("*").eq("id", r).single();
+        check(ord?.status === "cancelled");
+
+        await db
+          .from("cancellation_requests")
+          .update({
+            status: "approved",
+            admin_note: String(b.note || "Approved by admin").slice(0, 300),
+            reviewed_by: u,
+            reviewed_at: new Date().toISOString(),
+          })
+          .eq("id", reqRow.id);
+
+        if (ord.payment === "paid") {
+          const { data: refundOrd } = await db
+            .from("orders")
+            .update({ payment: "refunding" })
+            .eq("id", r)
+            .eq("payment", "paid")
+            .select()
+            .single();
+          if (refundOrd) {
+            const { data: pay } = await db.from("payments").select("*").eq("order_id", r).maybeSingle();
+            if (pay?.reference) {
+              const f = await razor("payments/" + pay.reference + "/refund", {
+                amount: refundOrd.total * 100,
+              });
+              await db.from("payments").update({ refund: f.id }).eq("order_id", r);
+            }
+          }
+        }
+
+        await db.from("order_status_history").insert({
+          order_id: r,
+          status: "cancelled",
+          note: "Cancellation approved by admin",
+          actor_id: u,
+        }).then(() => undefined, () => undefined);
+
+        await recordInAppNotification(db, {
+          audience: "customer",
+          recipientId: ord.owner,
+          eventType: "cancellation_approved",
+          title: "Cancellation Approved",
+          body: `Your cancellation for order #${ord.id.slice(0, 8)} was approved.${ord.payment === "paid" || ord.payment === "refunding" ? " Refund has been initiated." : ""}`,
+          orderId: ord.id,
+          dedupeKey: `cancel-app:${ord.id}`,
+        });
+
+        const { data: prof } = await db.from("profiles").select("email").eq("id", ord.owner).maybeSingle();
+        const custEmail = prof?.email || ord.address?.email;
+        if (custEmail) {
+          await queueAndSendEmail(db, {
+            recipient: custEmail,
+            eventType: "cancellation_approved",
+            orderId: ord.id,
+            subject: `Order Cancelled & Refund Initiated #${ord.id.slice(0, 8)}`,
+            idempotencyKey: `cust-cancel-app:${ord.id}`,
+            html: brandedEmailHtml({
+              title: "Cancellation Approved",
+              subtitle: "ORDER CANCELLED",
+              greeting: `Hello ${ord.address?.name || "Customer"},`,
+              bodyHtml: `<p>Your cancellation request for order <strong>#${ord.id.slice(0, 8)}</strong> has been approved.</p>
+                <p>${ord.payment === "paid" || ord.payment === "refunding" ? "Your Razorpay refund has been initiated and will reflect in 5–7 business days." : "No online payment was captured."}</p>`,
+            }),
+          });
+        }
+      }
+      if (b.action === "reject_cancellation") {
+        const { data: reqRow } = await db
+          .from("cancellation_requests")
+          .select("*")
+          .eq("order_id", r)
+          .eq("status", "requested")
+          .single();
+        check(reqRow);
+
+        const restoreStatus = reqRow.previous_status || "confirmed";
+        const { data: ord } = await db
+          .from("orders")
+          .update({ status: restoreStatus })
+          .eq("id", r)
+          .select()
+          .single();
+        check(ord);
+
+        const rejectReason = String(b.note || "Order is already being processed").slice(0, 300);
+        await db
+          .from("cancellation_requests")
+          .update({
+            status: "rejected",
+            admin_note: rejectReason,
+            reviewed_by: u,
+            reviewed_at: new Date().toISOString(),
+          })
+          .eq("id", reqRow.id);
+
+        await db.from("order_status_history").insert({
+          order_id: r,
+          status: restoreStatus,
+          note: `Cancellation rejected: ${rejectReason}`,
+          actor_id: u,
+        }).then(() => undefined, () => undefined);
+
+        await recordInAppNotification(db, {
+          audience: "customer",
+          recipientId: ord.owner,
+          eventType: "cancellation_rejected",
+          title: "Cancellation Request Declined",
+          body: `Your cancellation request for order #${ord.id.slice(0, 8)} was declined: ${rejectReason}`,
+          orderId: ord.id,
+          dedupeKey: `cancel-rej:${ord.id}`,
+        });
+
+        const { data: prof } = await db.from("profiles").select("email").eq("id", ord.owner).maybeSingle();
+        const custEmail = prof?.email || ord.address?.email;
+        if (custEmail) {
+          await queueAndSendEmail(db, {
+            recipient: custEmail,
+            eventType: "cancellation_rejected",
+            orderId: ord.id,
+            subject: `Cancellation Request Update #${ord.id.slice(0, 8)}`,
+            idempotencyKey: `cust-cancel-rej:${ord.id}`,
+            html: brandedEmailHtml({
+              title: "Cancellation Request Declined",
+              subtitle: "ORDER CONTINUING",
+              greeting: `Hello ${ord.address?.name || "Customer"},`,
+              bodyHtml: `<p>Your cancellation request for order <strong>#${ord.id.slice(0, 8)}</strong> could not be approved.</p>
+                <p><strong>Reason:</strong> ${rejectReason}</p>
+                <p>Your order remains active with status: <strong>${restoreStatus}</strong>.</p>`,
+            }),
+          });
+        }
       }
       if (b.action === "cancel") {
         await rpc("cancel_order", { r });
@@ -362,23 +714,30 @@ export async function POST(req: Request) {
         .eq("id", o.id)
         .then(() => undefined, () => undefined);
       await notifyPaidOrder(db, o.id, user.email);
-      return json({ ok: true });
+      return json({
+        ok: true,
+        order_id: o.id,
+        payment_id: p,
+        payment_method: actual.method || "online",
+      });
     }
 
     check(["quote", "checkout"].includes(b.action));
     const a = b.address,
       quote = b.action === "quote";
-    check(
-      typeof b.cash === "boolean" &&
-        (quote || Number.isSafeInteger(b.expected)) &&
-        b.items &&
-        Object.keys(b.items).length &&
-        [a.name, a.street, a.city, a.state].every(
-          (x) =>
-            typeof x === "string" && x.trim().length >= 2 && x.length < 250,
-        ) &&
-        /^[6-9]\d{9}$/.test(a.phone),
-    );
+    if (
+      typeof b.cash !== "boolean" ||
+      (!quote && !Number.isSafeInteger(b.expected)) ||
+      !b.items ||
+      !Object.keys(b.items).length ||
+      ![a?.name, a?.street, a?.city, a?.state].every(
+        (x) =>
+          typeof x === "string" && x.trim().length >= 2 && x.length < 250,
+      ) ||
+      !/^[6-9]\d{9}$/.test(a?.phone || "")
+    ) {
+      throw new Error("Please enter a valid name, full address, and 10-digit Indian mobile number.");
+    }
     if (!quote && !b.cash)
       check(
         key &&
@@ -443,10 +802,11 @@ export async function POST(req: Request) {
     }
     check(gateway.startsWith("order_"));
     return json({ ...totals, gateway, id: r });
-  } catch {
+  } catch (err: any) {
     return json(
       {
         error:
+          err?.message ||
           "Request unsuccessful. Check your details, stock and payment status.",
       },
       { status: 400 },

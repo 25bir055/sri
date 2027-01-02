@@ -139,6 +139,7 @@ export type AdminSectionKey =
   | "orders_shipped"
   | "orders_out"
   | "orders_delivered"
+  | "orders_cancellations"
   | "orders_cancelled"
   | "return_requests"
   | "customers"

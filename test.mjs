@@ -10,6 +10,7 @@ await run(
 await run(readFileSync("supabase/001.sql", "utf8"));
 await run(readFileSync("supabase/002_admin_product_redesign.sql", "utf8"));
 await run(readFileSync("supabase/003_complete_system.sql", "utf8"));
+await run(readFileSync("supabase/004_order_cancellation_refunds.sql", "utf8"));
 const user = crypto.randomUUID(),
   id = crypto.randomUUID();
 await run(`insert into auth.users values('${user}');set role service_role`);
@@ -58,5 +59,11 @@ assert.equal(prof.customer_ref, "SSS-CUS-00001");
 await run(`set role authenticated;set app.uid='${user}'`);
 assert.equal(await one("select * from delivery_verifications"), undefined);
 assert.equal(await one("select * from delivery_tokens"), undefined);
+await run("set role service_role");
+const canId = crypto.randomUUID();
+await reserve(canId, 1);
+await run(`update orders set status='cancellation_requested', payment='paid' where id='${canId}'`);
+await run(`select cancel_order('${canId}')`);
+assert.equal((await one(`select status from orders where id='${canId}'`)).status, "cancelled");
 console.log("OK");
 await db.close();

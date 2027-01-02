@@ -90,6 +90,7 @@ const NAV_GROUPS: {
       { key: "orders_shipped", label: "Shipped Orders", icon: Truck },
       { key: "orders_out", label: "Out for Delivery", icon: Truck },
       { key: "orders_delivered", label: "Delivered Orders", icon: CheckCircle2 },
+      { key: "orders_cancellations", label: "Cancellation Requests", icon: AlertTriangle },
       { key: "orders_cancelled", label: "Cancelled Orders", icon: X },
       { key: "return_requests", label: "Returns & Refunds", icon: RotateCcw },
     ],
@@ -209,6 +210,7 @@ export default function Admin() {
   const [coupons, setCoupons] = useState<any[]>([]);
   const [reviews, setReviews] = useState<any[]>([]);
   const [returns, setReturns] = useState<any[]>([]);
+  const [cancellations, setCancellations] = useState<any[]>([]);
   const [subscribers, setSubscribers] = useState<any[]>([]);
   const [storeSettings, setStoreSettings] = useState<Record<string, any>>({});
   const [shippingSettings, setShippingSettings] = useState<Record<string, any>>({});
@@ -315,6 +317,7 @@ export default function Admin() {
         cpnRes,
         revRes,
         retRes,
+        canRes,
         subRes,
         stRes,
         shRes,
@@ -329,6 +332,7 @@ export default function Admin() {
         client!.from("coupons").select("*").order("created_at", { ascending: false }),
         client!.from("reviews").select("*").order("created_at", { ascending: false }),
         client!.from("return_requests").select("*").order("created_at", { ascending: false }),
+        client!.from("cancellation_requests").select("*").order("created_at", { ascending: false }),
         client!.from("newsletter_subscribers").select("*").order("created_at", { ascending: false }),
         client!.from("store_settings").select("*").eq("id", 1).maybeSingle(),
         client!.from("shipping_settings").select("*").eq("id", 1).maybeSingle(),
@@ -345,6 +349,7 @@ export default function Admin() {
       setCoupons(cpnRes.data || []);
       setReviews(revRes.data || []);
       setReturns(retRes.data || []);
+      setCancellations(canRes.data || []);
       setSubscribers(subRes.data || []);
       setStoreSettings(stRes.data?.data || {});
       setShippingSettings(shRes.data || {});
@@ -587,6 +592,7 @@ export default function Admin() {
     orders_shipped: "shipped",
     orders_out: "out_for_delivery",
     orders_delivered: "delivered",
+    orders_cancellations: "cancellations",
     orders_cancelled: "cancelled",
   };
 
@@ -674,7 +680,10 @@ export default function Admin() {
                     const badge =
                       item.key === "orders_new_paid" && stats.newPaidOrders > 0
                         ? stats.newPaidOrders
-                        : item.key === "low_stock" && stats.lowStock.length + stats.outOfStock.length > 0
+                        : item.key === "orders_cancellations" &&
+                            orders.filter((o) => o.status === "cancellation_requested").length > 0
+                          ? orders.filter((o) => o.status === "cancellation_requested").length
+                          : item.key === "low_stock" && stats.lowStock.length + stats.outOfStock.length > 0
                           ? stats.lowStock.length + stats.outOfStock.length
                           : item.key === "notifications_centre" && unreadAlerts > 0
                             ? unreadAlerts
@@ -786,10 +795,22 @@ export default function Admin() {
                       </div>
                       <div className="max-h-64 divide-y divide-[#eadfd6] overflow-y-auto">
                         {(notifData.notifications || []).slice(0, 6).map((n: any) => (
-                          <div key={n.id} className="py-2">
+                          <button
+                            type="button"
+                            key={n.id}
+                            onClick={() => {
+                              setBellOpen(false);
+                              setSection(
+                                n.event_type === "cancellation_requested"
+                                  ? "orders_cancellations"
+                                  : "orders_confirmed",
+                              );
+                            }}
+                            className="block w-full py-2 text-left hover:bg-[#fffaf2]"
+                          >
                             <p className="font-semibold text-[#421521]">{n.title}</p>
                             <p className="text-[#766967]">{n.body}</p>
-                          </div>
+                          </button>
                         ))}
                         {!(notifData.notifications || []).length && (
                           <p className="py-4 text-center text-[#766967]">No alerts yet.</p>
@@ -926,6 +947,7 @@ export default function Admin() {
               key={section}
               orders={orders}
               shipments={shipments}
+              cancellations={cancellations}
               staff={staff}
               initialFilter={orderFilterMap[section]}
               onRefresh={() => refresh((r) => r + 1)}
