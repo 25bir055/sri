@@ -308,28 +308,47 @@ export async function POST(req: Request) {
         throw new Error("This order is no longer eligible for cancellation.");
       }
 
-      const { data: existingReq } = await db
+      const { data: existingReq, error: exErr } = await db
         .from("cancellation_requests")
         .select("id,status")
         .eq("order_id", ord.id)
         .maybeSingle();
-      if (existingReq) {
-        throw new Error("A cancellation request has already been submitted for this order.");
+      if (exErr?.code === "PGRST205") {
+        // Fallback when 004 migration hasn't been run yet: store in return_requests with [CANCEL] prefix
+        const { data: existingFb } = await db
+          .from("return_requests")
+          .select("order_id")
+          .eq("order_id", ord.id)
+          .maybeSingle();
+        if (existingFb) {
+          throw new Error("A cancellation or return request has already been submitted for this order.");
+        }
+        const { error: fbErr } = await db.from("return_requests").insert({
+          order_id: ord.id,
+          owner: u,
+          reason: `[CANCEL] ${reason}`,
+          status: "requested",
+        });
+        if (fbErr) throw new Error("Unable to submit cancellation request.");
+      } else {
+        if (existingReq) {
+          throw new Error("A cancellation request has already been submitted for this order.");
+        }
+        const { error: reqErr } = await db.from("cancellation_requests").insert({
+          order_id: ord.id,
+          owner: u,
+          reason,
+          previous_status: ord.status,
+          status: "requested",
+        });
+        if (reqErr) throw new Error("Unable to submit cancellation request.");
+
+        await db
+          .from("orders")
+          .update({ status: "cancellation_requested" })
+          .eq("id", ord.id)
+          .then(() => undefined, () => undefined);
       }
-
-      const { error: reqErr } = await db.from("cancellation_requests").insert({
-        order_id: ord.id,
-        owner: u,
-        reason,
-        previous_status: ord.status,
-        status: "requested",
-      });
-      if (reqErr) throw new Error("Unable to submit cancellation request.");
-
-      await db
-        .from("orders")
-        .update({ status: "cancellation_requested" })
-        .eq("id", ord.id);
 
       await db
         .from("order_status_history")
